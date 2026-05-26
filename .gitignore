@@ -7,7 +7,9 @@ dist/
 # Logs
 *.log
 wa-logs.txt
+wa-logs.txt.*
 mcp-logs.txt
+mcp-logs.txt.*
 
 # Baileys authentication data (IMPORTANT!)
 auth_info/
