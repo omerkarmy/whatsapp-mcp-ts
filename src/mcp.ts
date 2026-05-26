@@ -12,6 +12,7 @@ import {
   getMessagesAround,
   searchDbForContacts,
   searchMessages,
+  getContactDisplayName,
 } from "./database.ts";
 
 import { sendWhatsAppMessage, type WhatsAppSocket } from "./whatsapp.ts";
@@ -24,7 +25,7 @@ function formatDbMessageForJson(msg: DbMessage) {
     chat_name: msg.chat_name ?? "Unknown Chat",
     sender_jid: msg.sender ?? null,
     sender_display: msg.sender
-      ? msg.sender.split("@")[0]
+      ? (getContactDisplayName(msg.sender) ?? msg.sender.split("@")[0])
       : msg.is_from_me
         ? "Me"
         : "Unknown",
@@ -43,7 +44,7 @@ function formatDbChatForJson(chat: DbChat) {
     last_message_preview: chat.last_message ?? null,
     last_sender_jid: chat.last_sender ?? null,
     last_sender_display: chat.last_sender
-      ? chat.last_sender.split("@")[0]
+      ? (getContactDisplayName(chat.last_sender) ?? chat.last_sender.split("@")[0])
       : chat.last_is_from_me
         ? "Me"
         : null,

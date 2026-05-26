@@ -8,7 +8,14 @@ import {
   type proto,
   isJidGroup,
   jidNormalizedUser,
+  normalizeMessageContent,
 } from "@whiskeysockets/baileys";
+
+// Side-channel keys that ride alongside real content. Strip before type-detection.
+const SIDE_CHANNEL_KEYS = new Set([
+  "senderKeyDistributionMessage",
+  "messageContextInfo",
+]);
 import P from "pino";
 import path from "node:path";
 import open from "open";
@@ -18,6 +25,7 @@ import {
   storeMessage,
   storeChat,
   storeContact,
+  recordBridgeHealth,
   type Message as DbMessage,
 } from "./database.ts";
 
@@ -30,33 +38,87 @@ function parseMessageForDb(msg: WAMessage): DbMessage | null {
     return null;
   }
 
-  let content: string | null = null;
-  const messageType = Object.keys(msg.message)[0];
+  // Unwrap envelopes: ephemeralMessage, viewOnceMessage(V2/Extension),
+  // documentWithCaptionMessage, editedMessage. Baileys ships this helper;
+  // accessing msg.message directly misses the inner content.
+  const inner = normalizeMessageContent(msg.message) ?? msg.message;
 
-  if (msg.message.conversation) {
-    content = msg.message.conversation;
-  } else if (msg.message.extendedTextMessage?.text) {
-    content = msg.message.extendedTextMessage.text;
-  } else if (msg.message.imageMessage?.caption) {
-    content = `[Image] ${msg.message.imageMessage.caption}`;
-  } else if (msg.message.videoMessage?.caption) {
-    content = `[Video] ${msg.message.videoMessage.caption}`;
-  } else if (msg.message.documentMessage?.caption) {
-    content = `[Document] ${
-      msg.message.documentMessage.caption ||
-      msg.message.documentMessage.fileName ||
-      ""
-    }`;
-  } else if (msg.message.audioMessage) {
+  let content: string | null = null;
+
+  if (inner.conversation) {
+    content = inner.conversation;
+  } else if (inner.extendedTextMessage?.text) {
+    content = inner.extendedTextMessage.text;
+  } else if (inner.imageMessage) {
+    const cap = inner.imageMessage.caption;
+    content = cap ? `[Image] ${cap}` : `[Image]`;
+  } else if (inner.videoMessage) {
+    const cap = inner.videoMessage.caption;
+    content = cap ? `[Video] ${cap}` : `[Video]`;
+  } else if (inner.documentMessage) {
+    const m = inner.documentMessage;
+    const label = m.caption || m.fileName || "";
+    content = label ? `[Document] ${label}` : `[Document]`;
+  } else if (inner.audioMessage) {
     content = `[Audio]`;
-  } else if (msg.message.stickerMessage) {
+  } else if (inner.stickerMessage) {
     content = `[Sticker]`;
-  } else if (msg.message.locationMessage?.address) {
-    content = `[Location] ${msg.message.locationMessage.address}`;
-  } else if (msg.message.contactMessage?.displayName) {
-    content = `[Contact] ${msg.message.contactMessage.displayName}`;
-  } else if (msg.message.pollCreationMessage?.name) {
-    content = `[Poll] ${msg.message.pollCreationMessage.name}`;
+  } else if (inner.locationMessage?.address) {
+    content = `[Location] ${inner.locationMessage.address}`;
+  } else if (inner.contactMessage?.displayName) {
+    content = `[Contact] ${inner.contactMessage.displayName}`;
+  } else if (inner.contactsArrayMessage?.contacts?.length) {
+    const names = inner.contactsArrayMessage.contacts
+      .map((c) => c.displayName)
+      .filter((n): n is string => !!n)
+      .join(", ");
+    content = `[Contacts] ${names || inner.contactsArrayMessage.contacts.length + " entries"}`;
+  } else if (inner.pollCreationMessage?.name) {
+    content = `[Poll] ${inner.pollCreationMessage.name}`;
+  } else if (inner.pollUpdateMessage) {
+    content = `[Poll Vote]`;
+  } else if (inner.reactionMessage) {
+    const emoji = inner.reactionMessage.text || "";
+    const targetId = inner.reactionMessage.key?.id || "?";
+    content = emoji ? `[Reaction: ${emoji}] on ${targetId}` : `[Reaction Removed] on ${targetId}`;
+  } else if (inner.encReactionMessage) {
+    content = `[Encrypted Reaction]`;
+  } else if (inner.pinInChatMessage) {
+    const targetId = inner.pinInChatMessage.key?.id || "?";
+    const pinType = inner.pinInChatMessage.type;
+    content = pinType === 2 ? `[Unpinned] ${targetId}` : `[Pinned] ${targetId}`;
+  } else if (inner.protocolMessage) {
+    // Revokes, ephemeral toggles, app-state syncs. Surface revokes as tombstones;
+    // others are noisy but we log content-bearing protocol types for telemetry.
+    const ptype = inner.protocolMessage.type;
+    if (ptype === 0 /* REVOKE */) {
+      const targetId = inner.protocolMessage.key?.id || "?";
+      content = `[Deleted by sender] ${targetId}`;
+    }
+  } else if (inner.buttonsResponseMessage) {
+    const sel = inner.buttonsResponseMessage.selectedDisplayText
+      || inner.buttonsResponseMessage.selectedButtonId
+      || "?";
+    content = `[Button Response] ${sel}`;
+  } else if (inner.listResponseMessage?.title) {
+    content = `[List Response] ${inner.listResponseMessage.title}`;
+  } else if (inner.templateButtonReplyMessage?.selectedDisplayText) {
+    content = `[Template Reply] ${inner.templateButtonReplyMessage.selectedDisplayText}`;
+  } else if (inner.buttonsMessage?.contentText) {
+    content = `[Buttons] ${inner.buttonsMessage.contentText}`;
+  } else if (inner.templateMessage?.hydratedTemplate?.hydratedContentText) {
+    content = `[Template] ${inner.templateMessage.hydratedTemplate.hydratedContentText}`;
+  } else if (inner.groupInviteMessage?.groupName) {
+    content = `[Group Invite] ${inner.groupInviteMessage.groupName}`;
+  } else {
+    // Last resort: pick first content-bearing key (skip side-channels).
+    // This catches future Baileys envelopes we have not enumerated.
+    const contentKeys = Object.keys(inner).filter(
+      (k) => !SIDE_CHANNEL_KEYS.has(k)
+    );
+    if (contentKeys.length > 0) {
+      content = `[${contentKeys[0]}]`;
+    }
   }
 
   if (!content) {
@@ -94,6 +156,9 @@ function parseMessageForDb(msg: WAMessage): DbMessage | null {
   };
 }
 
+// Reconnect attempt counter. Reset on successful 'connection: open'.
+let reconnectAttempts = 0;
+
 export async function startWhatsAppConnection(
   logger: P.Logger
 ): Promise<WhatsAppSocket> {
@@ -111,7 +176,7 @@ export async function startWhatsAppConnection(
       keys: makeCacheableSignalKeyStore(state.keys, logger),
     },
     generateHighQualityLinkPreview: true,
-    shouldIgnoreJid: (jid) => isJidGroup(jid),
+    shouldIgnoreJid: () => false,
   });
 
   sock.ev.process(async (events) => {
@@ -124,8 +189,10 @@ export async function startWhatsAppConnection(
           { qrCodeData: qr },
           "QR Code Received. Copy the qrCodeData string and use a QR code generator (e.g., online website) to display and scan it with your WhatsApp app."
         );
-        // for now we roughly open the QR code in a browser
-        await open(`https://quickchart.io/qr?text=${encodeURIComponent(qr)}`);
+        // Only open QR in browser if WHATSAPP_SHOW_QR env var is set
+        if (process.env.WHATSAPP_SHOW_QR === "true") {
+          await open(`https://quickchart.io/qr?text=${encodeURIComponent(qr)}`);
+        }
       }
 
       if (connection === "close") {
@@ -137,8 +204,16 @@ export async function startWhatsAppConnection(
           lastDisconnect?.error
         );
         if (statusCode !== DisconnectReason.loggedOut) {
-          logger.info("Reconnecting...");
-          startWhatsAppConnection(logger);
+          recordBridgeHealth({ reconnects: 1 });
+          // Exponential backoff, capped at 60s. Without this, tight reconnect
+          // loops produced 48k+ disconnects/hr on 2026-05-25.
+          reconnectAttempts += 1;
+          const backoffMs = Math.min(1000 * 2 ** reconnectAttempts, 60000);
+          logger.info(
+            { attempt: reconnectAttempts, backoffMs },
+            "Reconnecting after backoff..."
+          );
+          setTimeout(() => startWhatsAppConnection(logger), backoffMs);
         } else {
           logger.error(
             "Connection closed: Logged Out. Please delete auth_info and restart."
@@ -146,8 +221,8 @@ export async function startWhatsAppConnection(
           process.exit(1);
         }
       } else if (connection === "open") {
+        reconnectAttempts = 0;
         logger.info(`Connection opened. WA user: ${sock.user?.name}`);
-        // console.log("Logged as", sock.user?.name);
       }
     }
 
@@ -184,14 +259,25 @@ export async function startWhatsAppConnection(
       );
 
       let storedCount = 0;
+      let skippedCount = 0;
       messages.forEach((msg) => {
         const parsed = parseMessageForDb(msg);
         if (parsed) {
           storeMessage(parsed);
           storedCount++;
+        } else {
+          skippedCount++;
+          const msgTypes = msg.message ? Object.keys(msg.message) : ['no-message'];
+          logger.warn(
+            { msgId: msg.key?.id, chatId: msg.key?.remoteJid, messageTypes: msgTypes },
+            "Skipped storing history-sync message (parsing failed or unsupported type)"
+          );
         }
       });
-      logger.info(`Stored ${storedCount} messages from history sync.`);
+      logger.info(
+        { stored: storedCount, skipped: skippedCount },
+        `History sync: stored ${storedCount}, skipped ${skippedCount}`
+      );
     }
 
     if (events["messages.upsert"]) {
@@ -201,8 +287,22 @@ export async function startWhatsAppConnection(
         "Received messages.upsert event"
       );
 
-      if (type === "notify" || type === "append") {
+      if (type === "notify" || type === "append" || type === "prepend") {
+        recordBridgeHealth({ events: messages.length });
         for (const msg of messages) {
+          // Capture sender's WhatsApp display name into contacts table so
+          // @lid JIDs resolve to readable names in list_chats / search_contacts.
+          if (!msg.key.fromMe && msg.pushName) {
+            const senderJid =
+              msg.key.participant || msg.key.remoteJid || null;
+            if (senderJid) {
+              storeContact({
+                jid: jidNormalizedUser(senderJid),
+                notify: msg.pushName,
+              });
+            }
+          }
+
           const parsed = parseMessageForDb(msg);
           if (parsed) {
             logger.info(
@@ -215,13 +315,44 @@ export async function startWhatsAppConnection(
               `Storing message: ${parsed.content.substring(0, 50)}...`
             );
             storeMessage(parsed);
+            recordBridgeHealth({ stored: 1 });
           } else {
+            recordBridgeHealth({ skipped: 1 });
+            const msgTypes = msg.message ? Object.keys(msg.message) : ['no-message'];
             logger.warn(
-              { msgId: msg.key?.id, chatId: msg.key?.remoteJid },
+              { msgId: msg.key?.id, chatId: msg.key?.remoteJid, messageTypes: msgTypes },
               "Skipped storing message (parsing failed or unsupported type)"
             );
           }
         }
+      }
+    }
+
+    if (events["contacts.upsert"]) {
+      const contacts = events["contacts.upsert"];
+      logger.info({ count: contacts.length }, "Received contacts.upsert event");
+      for (const c of contacts) {
+        if (!c.id) continue;
+        storeContact({
+          jid: c.id,
+          name: c.name ?? null,
+          notify: c.notify ?? null,
+          phoneNumber: (c as any).phoneNumber ?? null,
+        });
+      }
+    }
+
+    if (events["contacts.update"]) {
+      const contacts = events["contacts.update"];
+      logger.info({ count: contacts.length }, "Received contacts.update event");
+      for (const c of contacts) {
+        if (!c.id) continue;
+        storeContact({
+          jid: c.id,
+          name: c.name ?? null,
+          notify: c.notify ?? null,
+          phoneNumber: (c as any).phoneNumber ?? null,
+        });
       }
     }
 

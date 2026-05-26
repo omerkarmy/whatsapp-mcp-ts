@@ -40,6 +40,7 @@ export function initializeDatabase(): DatabaseSync {
   const db = getDb();
 
   db.exec("PRAGMA journal_mode = WAL");
+  db.exec("PRAGMA wal_checkpoint(PASSIVE)"); // Ensure fresh process instances see all committed data
 
   db.exec(`
         CREATE TABLE IF NOT EXISTS chats (
@@ -68,6 +69,16 @@ export function initializeDatabase(): DatabaseSync {
         name TEXT,
         notify TEXT,
         phone_number TEXT
+      );
+    `);
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS bridge_health (
+        hour TEXT PRIMARY KEY,
+        events_received INTEGER DEFAULT 0,
+        messages_stored INTEGER DEFAULT 0,
+        messages_skipped INTEGER DEFAULT 0,
+        reconnects INTEGER DEFAULT 0
       );
     `);
 
@@ -103,9 +114,7 @@ export function storeChat(chat: Partial<Chat> & { jid: string }): void {
       last_message_time:
         chat.last_message_time instanceof Date
           ? chat.last_message_time.toISOString()
-          : chat.last_message_time === null
-            ? null
-            : String(chat.last_message_time),
+          : null,
     });
   } catch (error) {
     console.error("Error storing chat:", error);
@@ -433,6 +442,89 @@ export function closeDatabase(): void {
     } catch (error) {
       console.error("Error closing database:", error);
     }
+  }
+}
+
+export function getContactDisplayName(jid: string): string | null {
+  if (!jid) return null;
+  const db = getDb();
+  try {
+    const stmt = db.prepare(`
+      SELECT COALESCE(name, notify, phone_number) AS display_name
+      FROM contacts
+      WHERE jid = ?
+      LIMIT 1
+    `);
+    const row = stmt.get(jid) as { display_name: string | null } | undefined;
+    return row?.display_name ?? null;
+  } catch (error) {
+    console.error("Error getting contact display name:", error);
+    return null;
+  }
+}
+
+export function recordBridgeHealth(delta: {
+  events?: number;
+  stored?: number;
+  skipped?: number;
+  reconnects?: number;
+}): void {
+  const db = getDb();
+  try {
+    const hour = new Date().toISOString().substring(0, 13); // YYYY-MM-DDTHH
+    const stmt = db.prepare(`
+      INSERT INTO bridge_health (hour, events_received, messages_stored, messages_skipped, reconnects)
+      VALUES (@hour, @events, @stored, @skipped, @reconnects)
+      ON CONFLICT(hour) DO UPDATE SET
+        events_received = events_received + excluded.events_received,
+        messages_stored = messages_stored + excluded.messages_stored,
+        messages_skipped = messages_skipped + excluded.messages_skipped,
+        reconnects      = reconnects      + excluded.reconnects
+    `);
+    stmt.run({
+      hour,
+      events: delta.events ?? 0,
+      stored: delta.stored ?? 0,
+      skipped: delta.skipped ?? 0,
+      reconnects: delta.reconnects ?? 0,
+    });
+  } catch (error) {
+    console.error("Error recording bridge_health:", error);
+  }
+}
+
+export function getBridgeHealth(
+  hoursBack: number = 24,
+): {
+  hour: string;
+  events_received: number;
+  messages_stored: number;
+  messages_skipped: number;
+  reconnects: number;
+  drop_rate: number;
+}[] {
+  const db = getDb();
+  try {
+    const stmt = db.prepare(`
+      SELECT hour, events_received, messages_stored, messages_skipped, reconnects
+      FROM bridge_health
+      WHERE hour >= ?
+      ORDER BY hour DESC
+    `);
+    const cutoff = new Date(Date.now() - hoursBack * 3600 * 1000)
+      .toISOString()
+      .substring(0, 13);
+    const rows = stmt.all(cutoff) as any[];
+    return rows.map((r) => ({
+      ...r,
+      drop_rate:
+        r.messages_stored + r.messages_skipped > 0
+          ? r.messages_skipped / (r.messages_stored + r.messages_skipped)
+          : 0,
+    }));
+  } catch (error) {
+    console.error("Error getting bridge_health:", error);
+    return [];
   }
 }
 
