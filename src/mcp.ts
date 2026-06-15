@@ -15,7 +15,7 @@ import {
   getContactDisplayName,
 } from "./database.ts";
 
-import { sendWhatsAppMessage, type WhatsAppSocket } from "./whatsapp.ts";
+import { type WhatsAppSocket } from "./whatsapp.ts";
 import { type P } from "pino";
 
 function formatDbMessageForJson(msg: DbMessage) {
@@ -398,17 +398,6 @@ export async function startMcpServer(
     },
     async ({ recipient, message }) => {
       mcpLogger.info(`[MCP Tool] Executing send_message to ${recipient}`);
-      if (!sock) {
-        mcpLogger.error(
-          "[MCP Tool Error] send_message failed: WhatsApp socket is not available.",
-        );
-        return {
-          isError: true,
-          content: [
-            { type: "text", text: "Error: WhatsApp connection is not active." },
-          ],
-        };
-      }
 
       let normalizedRecipient: string;
       try {
@@ -431,42 +420,47 @@ export async function startMcpServer(
         };
       }
 
+      // The WhatsApp socket lives only in the single daemon; this MCP server may
+      // be a read-only session child with no socket. Route the send through the
+      // daemon's loopback send endpoint (127.0.0.1:19543) so it goes over the one
+      // connection -- no second WhatsApp client. (2026-06-15, Shraga)
       try {
-        const result = await sendWhatsAppMessage(
-          waLogger,
-          sock,
-          normalizedRecipient,
-          message,
-        );
-
-        if (result && result.key && result.key.id) {
+        const resp = await fetch("http://127.0.0.1:19543/send", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ to: normalizedRecipient, text: message }),
+        });
+        const data: any = await resp.json().catch(() => ({}));
+        if (resp.ok && data.ok) {
           return {
             content: [
               {
                 type: "text",
-                text: `Message sent successfully to ${normalizedRecipient} (ID: ${result.key.id}).`,
-              },
-            ],
-          };
-        } else {
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text",
-                text: `Failed to send message to ${normalizedRecipient}. See server logs for details.`,
+                text: `Message sent successfully to ${normalizedRecipient} (ID: ${data.id}).`,
               },
             ],
           };
         }
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Failed to send to ${normalizedRecipient}: ${data.error || resp.statusText}. Is the WhatsApp daemon (com.omerkarmy.whatsapp-bridge) running and connected?`,
+            },
+          ],
+        };
       } catch (error: any) {
         mcpLogger.error(
-          `[MCP Tool Error] send_message failed for ${recipient}: ${error.message}`,
+          `[MCP Tool Error] send_message proxy failed for ${recipient}: ${error.message}`,
         );
         return {
           isError: true,
           content: [
-            { type: "text", text: `Error sending message: ${error.message}` },
+            {
+              type: "text",
+              text: `Could not reach the WhatsApp daemon to send: ${error.message}. Is com.omerkarmy.whatsapp-bridge running?`,
+            },
           ],
         };
       }

@@ -1,8 +1,9 @@
 import { pino } from "pino";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { existsSync, statSync, renameSync } from "node:fs";
 import { initializeDatabase } from "./database.ts";
-import { startWhatsAppConnection, type WhatsAppSocket } from "./whatsapp.ts";
+import { startWhatsAppConnection, sendWhatsAppMessage, type WhatsAppSocket } from "./whatsapp.ts";
 import { startMcpServer } from "./mcp.ts";
 
 // Redirect console.* to stderr so Baileys' internal logging (libsignal)
@@ -14,6 +15,7 @@ console.debug = stderrWrite;
 
 const dataDir = process.env.WHATSAPP_MCP_DATA_DIR || '.';
 const LOCK_PORT = 19542; // Arbitrary port used as a mutex
+const SEND_PORT = 19543; // loopback-only HTTP send endpoint (primary/daemon only)
 const LOG_ROTATE_THRESHOLD_BYTES = 100 * 1024 * 1024; // 100 MB
 
 function rotateIfTooBig(path: string) {
@@ -82,6 +84,52 @@ async function acquireConnectorLock(): Promise<boolean> {
   return false;
 }
 
+// The daemon is the only process holding the WhatsApp socket, but it has no MCP
+// client attached (stdin=/dev/null), so send_message MCP calls land in session
+// children that have no socket. Expose a tiny loopback-only HTTP send endpoint in
+// the daemon so the send_message tool (in any session) can proxy a send THROUGH
+// this single connection -- no second WhatsApp client, no concurrency/ban risk.
+// Bound to 127.0.0.1 only; never externally reachable. (2026-06-15, Shraga)
+function startSendServer(sock: WhatsAppSocket) {
+  const server = createHttpServer((req, res) => {
+    const reply = (code: number, obj: unknown) => {
+      res.writeHead(code, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    if (req.method !== "POST" || req.url !== "/send") {
+      reply(404, { ok: false, error: "POST /send only" });
+      return;
+    }
+    let body = "";
+    req.on("data", (c) => {
+      body += c;
+      if (body.length > 1_000_000) req.destroy(); // guard against runaway bodies
+    });
+    req.on("end", async () => {
+      try {
+        const { to, text } = JSON.parse(body || "{}");
+        if (!to || !text) {
+          reply(400, { ok: false, error: "missing 'to' or 'text'" });
+          return;
+        }
+        const result = await sendWhatsAppMessage(waLogger, sock, to, text);
+        if (result && result.key?.id) {
+          reply(200, { ok: true, id: result.key.id });
+        } else {
+          reply(502, { ok: false, error: "send failed (see wa-logs.txt)" });
+        }
+      } catch (e: any) {
+        reply(500, { ok: false, error: String(e?.message ?? e) });
+      }
+    });
+  });
+  server.on("error", (e) => mcpLogger.error({ err: e }, "Send endpoint error"));
+  server.listen(SEND_PORT, "127.0.0.1", () => {
+    mcpLogger.info(`Send endpoint listening on 127.0.0.1:${SEND_PORT}`);
+  });
+  return server;
+}
+
 async function main() {
   mcpLogger.info("Starting WhatsApp MCP Server...");
 
@@ -127,6 +175,11 @@ async function main() {
       mcpLogger.info("Designated connector: connecting to WhatsApp...");
       whatsappSocket = await startWhatsAppConnection(waLogger);
       mcpLogger.info("WhatsApp connection process initiated.");
+
+      // Expose the loopback send endpoint so the send_message MCP tool (which
+      // runs in socket-less session children) routes sends through this one
+      // connection. Primary/daemon only.
+      startSendServer(whatsappSocket);
     } else {
       mcpLogger.info(
         `${isConnector ? "Connector (lock busy)" : "Session instance"}: skipping WhatsApp connection. MCP queries read from the shared SQLite DB.`
