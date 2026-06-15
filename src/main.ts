@@ -63,11 +63,55 @@ function tryAcquireLock(): Promise<boolean> {
   });
 }
 
+// Only the detached launchd daemon competes for the lock and connects. Retry
+// briefly to ride out a launchctl reload overlap (the old daemon still flushing
+// and exiting), then fall back to read-only rather than flap. Session children
+// never call this at all -- they are unconditionally read-only secondaries.
+async function acquireConnectorLock(): Promise<boolean> {
+  const attempts = 5;
+  for (let i = 0; i < attempts; i++) {
+    if (await tryAcquireLock()) return true;
+    if (i < attempts - 1) {
+      mcpLogger.warn(
+        { attempt: i + 1 },
+        "Connection lock :19542 busy; retrying in 2s..."
+      );
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+  }
+  return false;
+}
+
 async function main() {
   mcpLogger.info("Starting WhatsApp MCP Server...");
 
   let whatsappSocket: WhatsAppSocket | null = null;
-  const isPrimary = await tryAcquireLock();
+
+  // Only the detached launchd daemon (BRIDGE_DETACHED=1) opens the WhatsApp
+  // connection. Every session-spawned instance (Claude Code / Desktop MCP stdio
+  // child) is ALWAYS a read-only secondary that answers queries from the shared
+  // SQLite DB and never touches WhatsApp.
+  //
+  // Why (2026-06-15, Shraga): previously *every* instance raced for the
+  // port-19542 lock and "won the lock" == "connect to WhatsApp". So whenever the
+  // daemon briefly died (KeepAlive gap) or during a launchctl reload, a
+  // short-lived session child could grab the lock and open a FRESH WhatsApp
+  // connection -- each one a new linked-device sync = a "sync complete" phone
+  // notification, and under the resulting multi-socket contention Baileys'
+  // executeInitQueries timed out (statusCode 408) and forced reconnects, which
+  // bounced the primary role between processes and produced all-day notification
+  // spam. Gating the connection on BRIDGE_DETACHED makes the daemon the single,
+  // stable connector and removes the role-bounce churn at the source. Session
+  // children no longer bind the lock at all, so they can never block the daemon
+  // from (re)claiming it either.
+  const isConnector = process.env.BRIDGE_DETACHED === "1";
+  const isPrimary = isConnector ? await acquireConnectorLock() : false;
+
+  if (isConnector && !isPrimary) {
+    mcpLogger.warn(
+      "Detached connector could not acquire lock :19542 (another connector holds it). Running read-only; launchd KeepAlive will retry on next restart."
+    );
+  }
 
   try {
     mcpLogger.info("Initializing database...");
@@ -80,11 +124,13 @@ async function main() {
       rotateIfTooBig(`${dataDir}/wa-logs.txt`);
       rotateIfTooBig(`${dataDir}/mcp-logs.txt`);
 
-      mcpLogger.info("Primary instance: connecting to WhatsApp...");
+      mcpLogger.info("Designated connector: connecting to WhatsApp...");
       whatsappSocket = await startWhatsAppConnection(waLogger);
       mcpLogger.info("WhatsApp connection process initiated.");
     } else {
-      mcpLogger.info("Secondary instance: skipping WhatsApp connection (another instance is connected). MCP queries will read from shared database.");
+      mcpLogger.info(
+        `${isConnector ? "Connector (lock busy)" : "Session instance"}: skipping WhatsApp connection. MCP queries read from the shared SQLite DB.`
+      );
     }
   } catch (error: any) {
     mcpLogger.fatal(
@@ -141,11 +187,17 @@ if (process.env.BRIDGE_DETACHED !== "1") {
     shutdown("stdin-end");
   });
 
-  // Safety net: if our parent dies without closing stdin (crash/kill -9),
-  // we get reparented to launchd (ppid=1). Poll every 30s and exit.
+  // Safety net for when stdin EOF does not arrive (parent crash / kill -9 of the
+  // spawning session). On macOS an orphan is reparented to launchd (ppid 1), but
+  // we exit on ANY ppid change: for a session child the parent is the spawning
+  // Claude process, so a changed ppid can only mean that process is gone == the
+  // session ended. Exiting on any change (not just reparent-to-1) is the backstop
+  // that stops read-only secondaries from piling up across days. Only armed for
+  // session children -- the daemon sets BRIDGE_DETACHED and skips this whole
+  // block. (broadened 2026-06-15, Shraga)
   const initialPpid = process.ppid;
   const parentWatchdog = setInterval(() => {
-    if (process.ppid !== initialPpid && process.ppid <= 1) {
+    if (process.ppid !== initialPpid) {
       mcpLogger.info(
         `Parent gone (ppid ${initialPpid} -> ${process.ppid}). Shutting down.`
       );

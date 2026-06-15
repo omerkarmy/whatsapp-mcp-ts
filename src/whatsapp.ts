@@ -16,6 +16,30 @@ const SIDE_CHANNEL_KEYS = new Set([
   "senderKeyDistributionMessage",
   "messageContextInfo",
 ]);
+
+// Event payloads that legitimately carry no storable text: encryption key
+// distribution, message-context side-channels, and app-state/protocol syncs.
+// These are normal WhatsApp protocol traffic, NOT lost messages, so they must
+// not inflate the bridge-health "drop rate" (which read 100% in quiet hours and
+// looked like data loss). Only a content-bearing message we genuinely fail to
+// parse counts as a real drop. (2026-06-15, Shraga)
+const NON_CONTENT_MESSAGE_KEYS = new Set([
+  "senderKeyDistributionMessage",
+  "messageContextInfo",
+  "protocolMessage", // REVOKE is captured as content above; the rest are app-state/ephemeral
+  "reactionMessage", // captured as content above; listed defensively
+  "pollUpdateMessage", // captured as content above; listed defensively
+]);
+
+// True when a message has no content-bearing payload by design, so skipping it
+// is expected rather than a parse failure (used only for health accounting).
+function isExpectedNonContent(msg: WAMessage): boolean {
+  if (!msg.message) return true; // receipts, status, delivery notifications
+  const contentKeys = Object.keys(msg.message).filter(
+    (k) => !NON_CONTENT_MESSAGE_KEYS.has(k)
+  );
+  return contentKeys.length === 0;
+}
 import P from "pino";
 import path from "node:path";
 import open from "open";
@@ -317,12 +341,23 @@ export async function startWhatsAppConnection(
             storeMessage(parsed);
             recordBridgeHealth({ stored: 1 });
           } else {
-            recordBridgeHealth({ skipped: 1 });
             const msgTypes = msg.message ? Object.keys(msg.message) : ['no-message'];
-            logger.warn(
-              { msgId: msg.key?.id, chatId: msg.key?.remoteJid, messageTypes: msgTypes },
-              "Skipped storing message (parsing failed or unsupported type)"
-            );
+            if (isExpectedNonContent(msg)) {
+              // Expected protocol noise (receipts, key distribution, app-state).
+              // Not a drop; log at debug only and do NOT count toward health.
+              logger.debug(
+                { msgId: msg.key?.id, chatId: msg.key?.remoteJid, messageTypes: msgTypes },
+                "Skipped non-content envelope (expected; not counted as a drop)"
+              );
+            } else {
+              // A real, content-bearing message we failed to parse: this IS a
+              // drop worth surfacing in the health gauge.
+              recordBridgeHealth({ skipped: 1 });
+              logger.warn(
+                { msgId: msg.key?.id, chatId: msg.key?.remoteJid, messageTypes: msgTypes },
+                "Skipped storing message (unrecognized content type -- real drop)"
+              );
+            }
           }
         }
       }
