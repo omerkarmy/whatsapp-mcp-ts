@@ -183,9 +183,67 @@ function parseMessageForDb(msg: WAMessage): DbMessage | null {
 // Reconnect attempt counter. Reset on successful 'connection: open'.
 let reconnectAttempts = 0;
 
+// ---------------------------------------------------------------------------
+// Power gate (2026-07-09, Shraga). Root cause of the phone "sync" notification
+// flood + the 2026-07-08 session corruption: on battery, macOS sleep/DarkWake
+// cycles kill the socket every 1-2 min; each reconnect = a fresh linked-device
+// sync = a push notification on Omer's phone, and reconnects mid-DarkWake get
+// killed mid-handshake, which eventually desynced the Signal session state
+// (13h of MessageCounterError, zero stored messages).
+// Gate: reconnect only when on AC power, OR on battery after 180s of proven
+// continuous wake (timer-drift detector; DarkWakes last 45-60s so they never
+// pass the sustained-wake test, but a lid-open working session does).
+// WhatsApp queues offline messages, so the backlog lands on the next connect.
+// ---------------------------------------------------------------------------
+import { execSync } from "node:child_process";
+
+let powerLastTick = Date.now();
+let powerAwakeSince = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  if (now - powerLastTick > 90_000) powerAwakeSince = now; // gap => we slept
+  powerLastTick = now;
+}, 30_000).unref();
+
+function isOnAC(): boolean {
+  try {
+    return execSync("pmset -g batt", { timeout: 5000 })
+      .toString()
+      .includes("'AC Power'");
+  } catch {
+    return true; // fail-open: never let a pmset hiccup keep the bridge down
+  }
+}
+
+function powerSuitable(): boolean {
+  return isOnAC() || Date.now() - powerAwakeSince > 180_000;
+}
+
+function waitForSuitablePower(logger: P.Logger): Promise<void> {
+  if (powerSuitable()) return Promise.resolve();
+  logger.info(
+    "Power gate: on battery during/after sleep. Suspending WhatsApp reconnect until AC power or 3 min of sustained wake."
+  );
+  return new Promise((resolve) => {
+    const timer = setInterval(() => {
+      if (powerSuitable()) {
+        clearInterval(timer);
+        logger.info("Power gate: power suitable again. Resuming connection.");
+        resolve();
+      }
+    }, 30_000);
+  });
+}
+
 export async function startWhatsAppConnection(
   logger: P.Logger
 ): Promise<WhatsAppSocket> {
+  // Power gate covers the initial connect too: a launchd (re)start that lands
+  // mid-sleep-cycle on battery idles here instead of churning. On a fresh
+  // process, sustained-wake is zero, so battery starts wait for AC or 3 min
+  // of proven wake.
+  await waitForSuitablePower(logger);
+
   initializeDatabase();
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
@@ -237,7 +295,10 @@ export async function startWhatsAppConnection(
             { attempt: reconnectAttempts, backoffMs },
             "Reconnecting after backoff..."
           );
-          setTimeout(() => startWhatsAppConnection(logger), backoffMs);
+          setTimeout(async () => {
+            await waitForSuitablePower(logger);
+            startWhatsAppConnection(logger);
+          }, backoffMs);
         } else {
           logger.error(
             "Connection closed: Logged Out. Please delete auth_info and restart."
