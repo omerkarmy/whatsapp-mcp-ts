@@ -190,13 +190,16 @@ let reconnectAttempts = 0;
 // sync = a push notification on Omer's phone, and reconnects mid-DarkWake get
 // killed mid-handshake, which eventually desynced the Signal session state
 // (13h of MessageCounterError, zero stored messages).
-// Gate: reconnect only when on AC power, OR on battery after 180s of proven
-// continuous wake (timer-drift detector; DarkWakes last 45-60s so they never
-// pass the sustained-wake test, but a lid-open working session does).
+// Gate v2 (2026-07-11): reconnect only after 180s of proven continuous wake,
+// REGARDLESS of power source. v1 waved through anything on AC, but the 07-10
+// desync happened during sleep/wake churn ON AC (lid closed): every cycle
+// reconnected mid-handshake until the Signal session corrupted again. Sleep
+// stability is the real precondition, not the power source. Timer-drift
+// detector: DarkWakes last 45-60s so they never accumulate 180s of unbroken
+// ticks; a real working session does.
 // WhatsApp queues offline messages, so the backlog lands on the next connect.
+// Cost: a fresh daemon start waits up to 3 min before its first connect.
 // ---------------------------------------------------------------------------
-import { execSync } from "node:child_process";
-
 let powerLastTick = Date.now();
 let powerAwakeSince = Date.now();
 setInterval(() => {
@@ -205,30 +208,20 @@ setInterval(() => {
   powerLastTick = now;
 }, 30_000).unref();
 
-function isOnAC(): boolean {
-  try {
-    return execSync("pmset -g batt", { timeout: 5000 })
-      .toString()
-      .includes("'AC Power'");
-  } catch {
-    return true; // fail-open: never let a pmset hiccup keep the bridge down
-  }
-}
-
-function powerSuitable(): boolean {
-  return isOnAC() || Date.now() - powerAwakeSince > 180_000;
+function wakeStable(): boolean {
+  return Date.now() - powerAwakeSince > 180_000;
 }
 
 function waitForSuitablePower(logger: P.Logger): Promise<void> {
-  if (powerSuitable()) return Promise.resolve();
+  if (wakeStable()) return Promise.resolve();
   logger.info(
-    "Power gate: on battery during/after sleep. Suspending WhatsApp reconnect until AC power or 3 min of sustained wake."
+    "Wake gate: no proven sustained wake yet. Suspending WhatsApp (re)connect until 3 min of unbroken wake."
   );
   return new Promise((resolve) => {
     const timer = setInterval(() => {
-      if (powerSuitable()) {
+      if (wakeStable()) {
         clearInterval(timer);
-        logger.info("Power gate: power suitable again. Resuming connection.");
+        logger.info("Wake gate: 3 min sustained wake. Resuming connection.");
         resolve();
       }
     }, 30_000);
