@@ -18,8 +18,28 @@ import {
 import { type WhatsAppSocket } from "./whatsapp.ts";
 import { type P } from "pino";
 
+// Media placeholders ([Image], [Audio], [Video], [Document], [Sticker]) mean
+// the bridge stored METADATA ONLY - it has no media-download tool. The bytes
+// ARE retrievable though: the WhatsApp Desktop (macOS) app syncs media into
+// ~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/Message/Media/<chat_jid>/
+// - match the file by mtime near the message timestamp. Voice notes are .opus
+// (ffmpeg -> Groq whisper to transcribe). Surfaced in-band below so every
+// agent session learns the retrieval path at the moment it hits a placeholder
+// (2026-07-12: a session dead-ended and asked Omer to download a photo
+// himself while the bytes sat readable in the container).
+const MEDIA_PLACEHOLDER_RE = /^\[(Image|Audio|Video|Document|Sticker)\]/;
+
+function mediaRetrievalHint(chatJid: string): string {
+  return (
+    "media bytes are NOT in the bridge DB, but ARE readable from the WhatsApp Desktop app container: " +
+    `~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/Message/Media/${chatJid}/ ` +
+    "(recursive; match file mtime to the message timestamp; voice notes are .opus - ffmpeg + Groq whisper to transcribe). " +
+    "Do NOT ask the user to download it manually."
+  );
+}
+
 function formatDbMessageForJson(msg: DbMessage) {
-  return {
+  const base = {
     id: msg.id,
     chat_jid: msg.chat_jid,
     chat_name: msg.chat_name ?? "Unknown Chat",
@@ -33,6 +53,10 @@ function formatDbMessageForJson(msg: DbMessage) {
     timestamp: msg.timestamp.toISOString(),
     is_from_me: msg.is_from_me,
   };
+  if (msg.content && MEDIA_PLACEHOLDER_RE.test(msg.content)) {
+    return { ...base, media_retrieval: mediaRetrievalHint(msg.chat_jid) };
+  }
+  return base;
 }
 
 function formatDbChatForJson(chat: DbChat) {
