@@ -13,6 +13,8 @@ mcp-logs.txt.*
 
 # Baileys authentication data (IMPORTANT!)
 auth_info/
+# Any copy of it too (auth_info.bak-*, auth_info.old, ...): 2026-10-21, Hercules F6
+auth_info*/
 
 # SQLite Database (keep data local)
 data/
