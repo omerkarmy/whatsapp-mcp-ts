@@ -200,16 +200,29 @@ let reconnectAttempts = 0;
 // WhatsApp queues offline messages, so the backlog lands on the next connect.
 // Cost: a fresh daemon start waits up to 3 min before its first connect.
 // ---------------------------------------------------------------------------
+// Gate v3 (2026-10-25, Shraga): node timers on macOS run on mach_absolute_time,
+// which stops in sleep, so the wall-clock gap between two 30s ticks is 30s plus
+// the sleep in between. The old 90s threshold therefore missed any sleep under
+// 60s, and lid-closed battery churn (45s DarkWakes, 45-75s sleeps) summed into
+// fake "3 min of wake": false opens at 2026-10-23 07:00:37Z and 2026-10-25
+// 05:40:20Z, 7 reconnect attempts mid-DarkWake, the class the gate exists to stop.
+// Now: any gap over 45s (a sleep over 15s) resets the clock, and wakeStable()
+// itself refuses while the drift tick has not run since a gap, because the gate
+// check is a separate interval that can fire first after a wake. Replayed over
+// the real pmset timeline: both false opens held, the legit opens unchanged.
+const SLEEP_GAP_MS = 45_000;
 let powerLastTick = Date.now();
 let powerAwakeSince = Date.now();
 setInterval(() => {
   const now = Date.now();
-  if (now - powerLastTick > 90_000) powerAwakeSince = now; // gap => we slept
+  if (now - powerLastTick > SLEEP_GAP_MS) powerAwakeSince = now; // gap => we slept
   powerLastTick = now;
 }, 30_000).unref();
 
 function wakeStable(): boolean {
-  return Date.now() - powerAwakeSince > 180_000;
+  const now = Date.now();
+  if (now - powerLastTick > SLEEP_GAP_MS) return false; // just woke, tick not run yet
+  return now - powerAwakeSince > 180_000;
 }
 
 function waitForSuitablePower(logger: P.Logger): Promise<void> {
