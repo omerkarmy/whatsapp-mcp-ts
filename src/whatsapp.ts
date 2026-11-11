@@ -264,7 +264,12 @@ export async function startWhatsAppConnection(
       keys: makeCacheableSignalKeyStore(state.keys, logger),
     },
     generateHighQualityLinkPreview: true,
-    shouldIgnoreJid: () => false,
+    // Ack-and-skip Meta AI (@bot) stanzas. Baileys 6.17.16 has no decode branch
+    // for @bot, so it threw "Unknown message type" without acking; the server then
+    // re-sent it at the head of the offline queue on every reconnect and nothing
+    // behind it was delivered (deaf 2026-11-10 08:23Z to 22:39Z). shouldIgnoreJid
+    // makes handleMessage ack before decode. We never read Meta AI chats.
+    shouldIgnoreJid: (jid) => typeof jid === "string" && jid.endsWith("@bot"),
   });
 
   sock.ev.process(async (events) => {
