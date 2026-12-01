@@ -2,6 +2,7 @@ import {
   makeWASocket,
   useMultiFileAuthState,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   makeCacheableSignalKeyStore,
   DisconnectReason,
   type WAMessage,
@@ -253,8 +254,18 @@ export async function startWhatsAppConnection(
   initializeDatabase();
 
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-  const { version, isLatest } = await fetchLatestBaileysVersion();
-  logger.info(`Using WA v${version.join(".")}, isLatest: ${isLatest}`);
+  // Take the client version from WhatsApp Web itself (sw.js). The Baileys-repo
+  // list went stale and the server answered every login with <failure
+  // reason=405> from 2026-12-01 00:14Z. The repo list stays as the fallback.
+  let { version, isLatest } = await fetchLatestWaWebVersion({});
+  let versionSource = "web.whatsapp.com";
+  if (!isLatest) {
+    ({ version, isLatest } = await fetchLatestBaileysVersion());
+    versionSource = "baileys repo (web fetch failed)";
+  }
+  logger.info(
+    `Using WA v${version.join(".")}, isLatest: ${isLatest}, source: ${versionSource}`
+  );
 
   const sock = makeWASocket({
     version,
@@ -290,7 +301,14 @@ export async function startWhatsAppConnection(
 
       if (connection === "close") {
         const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
+        // Log the raw code and the server's failure attrs: an unmapped code
+        // (e.g. a <failure reason=...> node) otherwise shows only "Unknown".
         logger.warn(
+          {
+            statusCode,
+            data: (lastDisconnect?.error as any)?.data,
+            message: (lastDisconnect?.error as any)?.message,
+          },
           `Connection closed. Reason: ${
             DisconnectReason[statusCode as number] || "Unknown"
           }`,
