@@ -259,7 +259,13 @@ export async function startWhatsAppConnection(
   // reason=405> from 2026-12-01 00:14Z. The repo list stays as the fallback.
   let { version, isLatest } = await fetchLatestWaWebVersion({});
   let versionSource = "web.whatsapp.com";
-  if (!isLatest) {
+  // Diagnostic override: WA_VERSION_PIN=<client_revision> pins one build.
+  const pin = Number(process.env.WA_VERSION_PIN || "");
+  if (pin > 0) {
+    version = [2, 3000, pin];
+    isLatest = false;
+    versionSource = "WA_VERSION_PIN";
+  } else if (!isLatest) {
     ({ version, isLatest } = await fetchLatestBaileysVersion());
     versionSource = "baileys repo (web fetch failed)";
   }
@@ -281,6 +287,25 @@ export async function startWhatsAppConnection(
     // behind it was delivered (deaf 2026-11-10 08:23Z to 22:39Z). shouldIgnoreJid
     // makes handleMessage ack before decode. We never read Meta AI chats.
     shouldIgnoreJid: (jid) => typeof jid === "string" && jid.endsWith("@bot"),
+  });
+
+  // WhatsApp now delivers status (story) updates as <status from=status@broadcast>
+  // stanzas, not <message>. Baileys 6.17.16 has no CB:status handler, so they
+  // were never acked: the server held the offline queue behind them (offline
+  // batch never completed, events stayed buffered, nothing stored from
+  // 2026-12-08 07:38Z) and closed the stream every ~50 min with the missing
+  // <ack class=status>. Ack and skip; no reader uses stories.
+  sock.ws.on("CB:status", async (node: any) => {
+    const a = node?.attrs || {};
+    if (!a.id || !a.from) return;
+    const attrs: Record<string, string> = { id: a.id, to: a.from, class: "status" };
+    if (a.type) attrs.type = a.type;
+    if (a.participant) attrs.participant = a.participant;
+    try {
+      await sock.sendNode({ tag: "ack", attrs });
+    } catch (err) {
+      logger.warn({ err, id: a.id }, "failed to ack status stanza");
+    }
   });
 
   sock.ev.process(async (events) => {
